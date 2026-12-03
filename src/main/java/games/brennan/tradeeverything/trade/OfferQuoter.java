@@ -5,6 +5,7 @@ import games.brennan.tradeeverything.config.TradeEverythingConfig;
 import net.minecraft.world.entity.npc.AbstractVillager;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 
@@ -41,14 +42,26 @@ public final class OfferQuoter {
         Item payout = TradePricer.payoutForDemand(input,
             TradePricer.payoutFor(input, preferred, offers, config), preferred, offers, config, demand);
         int payoutValue = TradePricer.payoutValueUnits(payout, offers);
-        Optional<MerchantOffer> valued = TradePricer.quote(input, payout, payoutValue, config, demand)
+        Optional<MerchantOffer> goods = TradePricer.quote(input, payout, payoutValue, config, demand)
             .map(quote -> SyntheticOfferFactory.priced(input, quote.costCount(), payout, quote.resultCount()));
+        // No quote in the villager's goods (an item crafted from one of them caps at zero): pay emeralds.
+        Optional<MerchantOffer> valued = EmeraldFallback.orEmeralds(goods, payout == Items.EMERALD,
+            () -> emeraldQuote(input, offers, config, demand));
+        if (goods.isEmpty() && valued.isPresent()) payoutValue = TradePricer.payoutValueUnits(Items.EMERALD, offers);
         // The villager's own stock buys back at 10% under its live price — a
         // ceiling, not the price: an item valued below that sells for its value.
         Optional<MerchantOffer> buyback = BuybackPricer.buybackOffer(input, offers, demand);
         if (buyback.isEmpty()) return valued;
         if (valued.isEmpty()) return buyback;
         return paysLess(valued.get(), payoutValue, buyback.get(), offers) ? valued : buyback;
+    }
+
+    /** The same input quoted for emeralds: the fallback when the villager's goods can't pay. */
+    private static Optional<MerchantOffer> emeraldQuote(ItemStack input, MerchantOffers offers,
+                                                        TradeEverythingConfig config, double demand) {
+        int emeraldValue = TradePricer.payoutValueUnits(Items.EMERALD, offers);
+        return TradePricer.quote(input, Items.EMERALD, emeraldValue, config, demand)
+            .map(quote -> SyntheticOfferFactory.priced(input, quote.costCount(), Items.EMERALD, quote.resultCount()));
     }
 
     /** Whether the valuation quote pays less per input item than the buy-back. */
