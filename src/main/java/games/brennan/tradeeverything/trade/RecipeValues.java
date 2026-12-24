@@ -1,6 +1,7 @@
 package games.brennan.tradeeverything.trade;
 
 import games.brennan.tradeeverything.config.TradeEverythingConfig;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -26,6 +27,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +44,8 @@ import java.util.OptionalInt;
  * recipe index rebuilds (world load, {@code /reload}, config reload): each
  * pass prices every recipe whose ingredients are already resolved
  * (override → previously derived → rarity for uncraftable items), keeping
- * the minimum, until stable. Runtime lookups are a map get. A recursive
+ * the minimum, until stable; {@link RecipeSolver} then prices items that
+ * craft into each other. Runtime lookups are a map get. A recursive
  * per-lookup derivation is deliberately avoided — without full memoisation
  * it explodes combinatorially on ingredient families like dyes/planks/wool
  * (froze the server thread for minutes on first valuation).</p>
@@ -52,7 +56,8 @@ public final class RecipeValues {
     private record IndexedRecipe(List<ItemStack[]> ingredientOptions, int resultCount) {}
 
     private static final Logger LOGGER = LoggerFactory.getLogger("TradeEverything");
-    private static final int MAX_PASSES = 64;
+    /** How nuggets are named, in vanilla and the mods that follow it. */
+    private static final String NUGGET_SUFFIX = "_nugget";
 
     private static volatile RecipeManager indexedManager;
     private static volatile TradeEverythingConfig indexedConfig;
@@ -230,56 +235,29 @@ public final class RecipeValues {
     }
 
     /**
-     * Fixed-point solve. A recipe prices once every ingredient resolves
-     * (override → derived-so-far → rarity for uncraftable items); the item
-     * keeps min-over-recipes. Values only ever decrease, so iteration
-     * terminates; unresolved cycles simply stay absent and fall back to rarity
-     * at lookup time.
-     *
-     * <p>The result is deliberately NOT floored at the item's rarity value. A
-     * floor breaks the arbitrage-free property this table exists for: with
-     * planks and sticks both floored up to a COMMON item's value, one log
-     * crafted into 8 sticks was worth 8 logs. Sub-sixteenth precision
-     * ({@link ItemValuation#PRECISION}) is what leaves room under the floor —
-     * a stick prices at a quarter of a plank, a plank at a quarter of a log.</p>
+     * Prices every craftable item ({@link RecipeSolver}). The result is deliberately
+     * NOT floored at the item's rarity value. A floor breaks the arbitrage-free
+     * property this table exists for: with planks and sticks both floored up to a
+     * COMMON item's value, one log crafted into 8 sticks was worth 8 logs.
+     * Sub-sixteenth precision ({@link ItemValuation#PRECISION}) is what leaves room
+     * under the floor: a stick prices at a quarter of a plank, a plank at a quarter
+     * of a log.
      */
     private static Map<Item, Integer> solve(Map<Item, List<IndexedRecipe>> index) {
-        Map<Item, Integer> values = new HashMap<>();
-        for (int pass = 0; pass < MAX_PASSES; pass++) {
-            boolean changed = false;
-            for (Map.Entry<Item, List<IndexedRecipe>> entry : index.entrySet()) {
-                Item item = entry.getKey();
-                long best = Long.MAX_VALUE;
-                for (IndexedRecipe recipe : entry.getValue()) {
-                    long cost = recipeCost(recipe, index, values);
-                    if (cost >= 0) best = Math.min(best, cost / recipe.resultCount());
-                }
-                if (best == Long.MAX_VALUE) continue;
-                int floored = (int) Math.min(Integer.MAX_VALUE, Math.max(1, best));
-                Integer current = values.get(item);
-                if (current == null || floored < current) {
-                    values.put(item, floored);
-                    changed = true;
-                }
-            }
-            if (!changed) break;
-        }
-        return Map.copyOf(values);
+        Map<Item, List<RecipeSolver.Recipe<Item>>> recipes = new HashMap<>();
+        index.forEach((item, list) -> recipes.put(item, list.stream().map(RecipeValues::toSolverRecipe).toList()));
+        return new RecipeSolver<>(recipes,
+            item -> ItemValuation.overrideValue(new ItemStack(item)),
+            item -> ItemValuation.rarityValue(new ItemStack(item)),
+            item -> BuiltInRegistries.ITEM.getKey(item).getPath().endsWith(NUGGET_SUFFIX),
+            Comparator.comparing(item -> BuiltInRegistries.ITEM.getKey(item).toString())).solve();
     }
 
-    /** Total ingredient cost, or -1 if any ingredient is still unresolved. */
-    private static long recipeCost(IndexedRecipe recipe, Map<Item, List<IndexedRecipe>> index, Map<Item, Integer> values) {
-        long cost = 0;
-        for (ItemStack[] options : recipe.ingredientOptions()) {
-            int cheapest = Integer.MAX_VALUE;
-            for (ItemStack option : options) {
-                int value = ingredientValue(option.getItem(), index, values);
-                if (value >= 0) cheapest = Math.min(cheapest, value);
-            }
-            if (cheapest == Integer.MAX_VALUE) return -1;
-            cost += cheapest;
-        }
-        return cost;
+    private static RecipeSolver.Recipe<Item> toSolverRecipe(IndexedRecipe recipe) {
+        List<List<Item>> slots = recipe.ingredientOptions().stream()
+            .map(options -> Arrays.stream(options).map(ItemStack::getItem).distinct().toList())
+            .toList();
+        return new RecipeSolver.Recipe<>(slots, recipe.resultCount());
     }
 
     /**
@@ -323,15 +301,5 @@ public final class RecipeValues {
             if (option.getItem() != first) return null;
         }
         return first;
-    }
-
-    /** Override → derived-so-far → rarity for uncraftable; -1 if not yet resolved. */
-    private static int ingredientValue(Item item, Map<Item, List<IndexedRecipe>> index, Map<Item, Integer> values) {
-        ItemStack stack = new ItemStack(item);
-        OptionalInt override = ItemValuation.overrideValue(stack);
-        if (override.isPresent()) return override.getAsInt();
-        Integer derived = values.get(item);
-        if (derived != null) return derived;
-        return index.containsKey(item) ? -1 : ItemValuation.rarityValue(stack);
     }
 }
